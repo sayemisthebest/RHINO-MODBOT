@@ -1,0 +1,5 @@
+{
+  "reminderTickMs": 5000,
+  "ticketChannelPrefix": "ticket",
+  "ticketWelcomeMessage": "Please describe your issue here. A moderator will assist you soon."
+}
