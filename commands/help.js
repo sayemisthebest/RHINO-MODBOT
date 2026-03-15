@@ -45,6 +45,11 @@ module.exports = {
           name: "Exports",
           value:
             "`/members-export`\n`/members-after-post message_link:<link>`",
+        },
+        {
+          name: "Direct Messages",
+          value:
+            "`/dmuser single user:@user message:<text> [file:attachment]`\n`/dmuser bulk message:<text>` (upload .txt with usernames/IDs, optionally attach media files)",
         }
       )
       .setFooter({ text: "Tip: Most moderation commands require admin/mod permissions." });

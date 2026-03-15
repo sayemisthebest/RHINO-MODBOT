@@ -220,6 +220,7 @@ async function resolveUserId(guild, input) {
 }
 
 const pendingRoleOps = new Map();
+const pendingDMOps = new Map();
 
 function normalizeTagLike(line) {
   return line.toLowerCase();
@@ -281,53 +282,151 @@ async function applyRoleFromText({ guild, role, mode, text }) {
   return { count, notFound, failed };
 }
 
+async function sendBulkDMs({ guild, client, messageContent, text, files = [] }) {
+  const lines = parseLines(text);
+  await guild.members.fetch().catch(() => null);
+
+  let sent = 0;
+  let failed = [];
+  let notFound = [];
+
+  for (const line of lines) {
+    try {
+      let user = null;
+
+      // Try to resolve by user ID
+      if (/^\d{16,20}$/.test(line)) {
+        user = await client.users.fetch(line).catch(() => null);
+      } else {
+        // Try to find in guild members by username
+        const needle = normalizeTagLike(line);
+        const member = guild.members.cache.find((m) => {
+          const u = m.user;
+          const discrim = u.discriminator && u.discriminator !== "0" ? `#${u.discriminator}` : "";
+          const tagLike = normalizeTagLike(`${u.username}${discrim}`);
+          const usernameLike = normalizeTagLike(u.username);
+          return needle === tagLike || needle === usernameLike;
+        });
+        user = member ? member.user : null;
+      }
+
+      if (!user) {
+        notFound.push(line);
+        continue;
+      }
+
+      try {
+        const dmOptions = { content: messageContent };
+        if (files.length > 0) {
+          dmOptions.files = files;
+        }
+        await user.send(dmOptions);
+        sent++;
+      } catch (dmErr) {
+        // User has DMs disabled or doesn't accept DMs
+        failed.push(line);
+      }
+    } catch (e) {
+      failed.push(line);
+    }
+  }
+
+  return { sent, notFound, failed };
+}
 
 client.on(Events.MessageCreate, async (message) => {
   if (!message.guild || message.author.bot) return;
 
   const key = `${message.guild.id}:${message.author.id}`;
-  const pending = pendingRoleOps.get(key);
-  if (!pending) return;
-  if (pending.channelId !== message.channel.id) return;
-  if (pending.expiresAt <= Date.now()) {
+  
+  // Check for pending role operations
+  const pendingRole = pendingRoleOps.get(key);
+  if (pendingRole) {
+    if (pendingRole.channelId !== message.channel.id) return;
+    if (pendingRole.expiresAt <= Date.now()) {
+      pendingRoleOps.delete(key);
+      return;
+    }
+
+    const attachment = message.attachments.find((a) => a.name && a.name.toLowerCase().endsWith(".txt"));
+    if (!attachment) return;
+
     pendingRoleOps.delete(key);
+
+    const role = await message.guild.roles.fetch(pendingRole.roleId).catch(() => null);
+    if (!role) {
+      await message.reply("? Role not found.").catch(() => null);
+      return;
+    }
+
+    const res = await fetch(attachment.url).catch(() => null);
+    if (!res || !res.ok) {
+      await message.reply("? Failed to download file.").catch(() => null);
+      return;
+    }
+
+    const text = await res.text();
+    const result = await applyRoleFromText({ guild: message.guild, role, mode: pendingRole.mode, text });
+
+    let msg =
+      pendingRole.mode === "add"
+        ? `Done. Added role **${role.name}** to **${result.count}** user(s).`
+        : `Done. Removed role **${role.name}** from **${result.count}** user(s).`;
+    if (result.notFound.length) msg += `\nNot found: ${result.notFound.length}`;
+    if (result.failed.length) msg += `\nFailed: ${result.failed.length}`;
+
+    const reply = await message.reply(msg).catch(() => null);
+
+    if (message.guild.members.me?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) {
+      message.delete().catch(() => null);
+      if (reply) setTimeout(() => reply.delete().catch(() => null), 15000);
+    }
     return;
   }
 
-  const attachment = message.attachments.find((a) => a.name && a.name.toLowerCase().endsWith(".txt"));
-  if (!attachment) return;
+  // Check for pending DM operations
+  const pendingDM = pendingDMOps.get(key);
+  if (pendingDM) {
+    if (pendingDM.channelId !== message.channel.id) return;
+    if (pendingDM.expiresAt <= Date.now()) {
+      pendingDMOps.delete(key);
+      await message.reply("❌ Bulk DM request expired. Please try again.").catch(() => null);
+      return;
+    }
 
-  pendingRoleOps.delete(key);
+    const txtAttachment = message.attachments.find((a) => a.name && a.name.toLowerCase().endsWith(".txt"));
+    if (!txtAttachment) return;
 
-  const role = await message.guild.roles.fetch(pending.roleId).catch(() => null);
-  if (!role) {
-    await message.reply("? Role not found.").catch(() => null);
+    pendingDMOps.delete(key);
+
+    const res = await fetch(txtAttachment.url).catch(() => null);
+    if (!res || !res.ok) {
+      await message.reply("? Failed to download file.").catch(() => null);
+      return;
+    }
+
+    const text = await res.text();
+    
+    // Collect any media files (non-.txt attachments)
+    const mediaFiles = Array.from(message.attachments.values()).filter((a) => !a.name || !a.name.toLowerCase().endsWith(".txt")).map((a) => a.url);
+    
+    const result = await sendBulkDMs({ guild: message.guild, client, messageContent: pendingDM.messageContent, text, files: mediaFiles });
+
+    let msg = `Done. Sent DMs to **${result.sent}** user(s)${mediaFiles.length > 0 ? ` with **${mediaFiles.length}** file(s)` : ""}.`;
+    if (result.notFound.length) msg += `\nNot found: ${result.notFound.length}`;
+    if (result.failed.length) msg += `\nFailed (DMs disabled): ${result.failed.length}`;
+
+    const reply = await message.reply(msg).catch(() => null);
+
+    if (message.guild.members.me?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) {
+      message.delete().catch(() => null);
+      if (reply) setTimeout(() => reply.delete().catch(() => null), 15000);
+    }
     return;
   }
+});
 
-  const res = await fetch(attachment.url).catch(() => null);
-  if (!res || !res.ok) {
-    await message.reply("? Failed to download file.").catch(() => null);
-    return;
-  }
-
-  const text = await res.text();
-  const result = await applyRoleFromText({ guild: message.guild, role, mode: pending.mode, text });
-
-  let msg =
-    pending.mode === "add"
-      ? `Done. Added role **${role.name}** to **${result.count}** user(s).`
-      : `Done. Removed role **${role.name}** from **${result.count}** user(s).`;
-  if (result.notFound.length) msg += `\nNot found: ${result.notFound.length}`;
-  if (result.failed.length) msg += `\nFailed: ${result.failed.length}`;
-
-  const reply = await message.reply(msg).catch(() => null);
-
-  if (message.guild.members.me?.permissions?.has(PermissionsBitField.Flags.ManageMessages)) {
-    message.delete().catch(() => null);
-    if (reply) setTimeout(() => reply.delete().catch(() => null), 15000);
-  }
-});client.once(Events.ClientReady, () => {
+client.once(Events.ClientReady, () => {
   console.log(`✅ Logged in as ${client.user.tag}`);
 
   setInterval(() => {
@@ -342,7 +441,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     const command = client.commands.get(interaction.commandName);
     if (!command) return;
     try {
-      await command.execute(interaction, { REMINDERS_PATH, TICKETS_PATH, readJson, writeJson, config });
+      await command.execute(interaction, { REMINDERS_PATH, TICKETS_PATH, readJson, writeJson, config, pendingDMOps });
     } catch (err) {
       console.error(err);
       const msg = "❌ Something went wrong running that command.";
